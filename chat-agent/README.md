@@ -184,6 +184,34 @@ Imports the previously analyzed file into Neo4j using selected schema.
 }
 ```
 
+### POST `/api/ml/suggest`
+
+Generate AI suggestions from customer-centric churn data already loaded in Neo4j (database `network`).
+
+**Request:**
+```json
+{
+  "question": "Which customer segments are highest churn risk and what should we do next?",
+  "limit": 5
+}
+```
+
+**Response (example):**
+```json
+{
+  "message": "Actionable retention recommendations...",
+  "insights": {
+    "summary": {
+      "totalCustomers": 7043,
+      "predictedChurnRatePct": 12.88
+    },
+    "contractRisk": [],
+    "paymentRisk": [],
+    "atRiskCustomers": []
+  }
+}
+```
+
 ## Architecture
 
 ### Backend (server.js)

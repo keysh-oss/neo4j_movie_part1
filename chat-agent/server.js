@@ -2,6 +2,9 @@ require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { execFile } = require('child_process');
 const neo4j = require('neo4j-driver');
 const multer = require('multer');
 const { parse } = require('csv-parse/sync');
@@ -21,6 +24,12 @@ const upload = multer({
 });
 
 let latestUploadContext = null;
+let latestMlRunContext = null;
+
+const REPO_ROOT = path.resolve(__dirname, '..');
+const ML_PIPELINE_DIR = path.join(REPO_ROOT, 'ml-pipeline');
+const ML_PIPELINE_SCRIPT = path.join(ML_PIPELINE_DIR, 'run_pipeline.py');
+const DEFAULT_PYTHON_BIN = path.join(REPO_ROOT, '.venv', 'bin', 'python');
 
 // Initialize Neo4j Driver
 const driver = neo4j.driver(
@@ -55,7 +64,7 @@ const openai = new OpenAI({
  */
 async function queryNeo4j(cypher, params = {}) {
   const session = driver.session({
-    database: process.env.NEO4J_DATABASE || 'neo4j'
+    database: process.env.NEO4J_DATABASE || 'network'
   });
   
   try {
@@ -67,6 +76,219 @@ async function queryNeo4j(cypher, params = {}) {
   } finally {
     await session.close();
   }
+}
+
+function runPythonScript(pythonBin, scriptPath, args = [], env = process.env) {
+  return new Promise((resolve, reject) => {
+    execFile(
+      pythonBin,
+      [scriptPath, ...args],
+      {
+        cwd: REPO_ROOT,
+        env,
+        maxBuffer: 1024 * 1024 * 20,
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          return reject(new Error(`ML pipeline execution failed: ${stderr || error.message}`));
+        }
+        resolve({ stdout, stderr });
+      }
+    );
+  });
+}
+
+function parseJsonFromStdout(stdout = '') {
+  const extracted = extractFirstJSONObject(String(stdout || ''));
+  if (!extracted) {
+    throw new Error('Unable to parse ML pipeline JSON output.');
+  }
+  return JSON.parse(extracted);
+}
+
+function readCsvPreview(filePath, maxRows = 20) {
+  if (!filePath || !fs.existsSync(filePath)) return [];
+  const raw = fs.readFileSync(filePath, 'utf-8');
+  const rows = parse(raw, { columns: true, skip_empty_lines: true, trim: true });
+  return rows.slice(0, maxRows);
+}
+
+function resolveExistingPythonBin() {
+  if (process.env.PYTHON_BIN && fs.existsSync(process.env.PYTHON_BIN)) {
+    return process.env.PYTHON_BIN;
+  }
+  if (fs.existsSync(DEFAULT_PYTHON_BIN)) {
+    return DEFAULT_PYTHON_BIN;
+  }
+  return 'python3';
+}
+
+function buildLocalMlSuggestions(payload = {}, question = '') {
+  const summary = payload?.summary || {};
+  const topContracts = Array.isArray(payload?.contractRisk) ? payload.contractRisk.slice(0, 3) : [];
+  const topPayments = Array.isArray(payload?.paymentRisk) ? payload.paymentRisk.slice(0, 3) : [];
+
+  const lines = [];
+  lines.push(`Analyzed ${summary.totalCustomers || 0} customers in the network graph.`);
+  lines.push(`Predicted churn rate is ${summary.predictedChurnRatePct || 0}% (${summary.predictedChurnCustomers || 0} customers).`);
+
+  if (topContracts.length) {
+    lines.push(`Highest-risk contracts: ${topContracts.map(x => `${x.contract} (${x.predictedChurnRatePct}%)`).join(', ')}.`);
+  }
+  if (topPayments.length) {
+    lines.push(`Highest-risk payment methods: ${topPayments.map(x => `${x.paymentMethod} (${x.predictedChurnRatePct}%)`).join(', ')}.`);
+  }
+
+  lines.push('Suggested actions: target high-risk segments with retention offers, prioritize proactive support outreach, and monitor churn probability weekly.');
+
+  if (question) {
+    lines.push(`Question context: ${question}`);
+  }
+
+  return lines.join('\n');
+}
+
+function isMlSuggestionQuestion(message = '') {
+  const text = String(message || '').toLowerCase();
+  if (!text) return false;
+
+  const churnSignals = [
+    'churn',
+    'retention',
+    'at risk',
+    'highest risk',
+    'customer segments',
+    'segment',
+    'what should we do',
+    'recommend',
+    'suggestion',
+    'predicted churn'
+  ];
+
+  return churnSignals.some(signal => text.includes(signal));
+}
+
+async function getMlSuggestionPayload(question = '', limit = 10) {
+  const safeLimit = Number.isFinite(Number(limit)) ? Math.max(1, Math.min(50, Number(limit))) : 10;
+
+  const summaryRows = await queryNeo4j(
+    `
+    MATCH (c:Customer)
+    RETURN
+      count(c) AS totalCustomers,
+      sum(CASE WHEN toLower(coalesce(c.actual_churn, '')) = 'yes' THEN 1 ELSE 0 END) AS actualChurnCustomers,
+      sum(CASE WHEN toLower(coalesce(c.predicted_churn, '')) = 'yes' THEN 1 ELSE 0 END) AS predictedChurnCustomers
+    `
+  );
+
+  const contractRisk = await queryNeo4j(
+    `
+    MATCH (c:Customer)-[:USES_CONTRACT]->(ct:Contract)
+    WITH ct.name AS contract,
+         count(c) AS totalCustomers,
+         sum(CASE WHEN toLower(coalesce(c.predicted_churn, '')) = 'yes' THEN 1 ELSE 0 END) AS predictedChurnCustomers
+    RETURN
+      contract,
+      totalCustomers,
+      predictedChurnCustomers,
+      CASE WHEN totalCustomers = 0 THEN 0 ELSE round((toFloat(predictedChurnCustomers) / totalCustomers) * 100, 2) END AS predictedChurnRatePct
+    ORDER BY predictedChurnRatePct DESC, totalCustomers DESC
+    LIMIT toInteger($limit)
+    `,
+    { limit: safeLimit }
+  );
+
+  const paymentRisk = await queryNeo4j(
+    `
+    MATCH (c:Customer)-[:PAYS_VIA]->(pm:PaymentMethod)
+    WITH pm.name AS paymentMethod,
+         count(c) AS totalCustomers,
+         sum(CASE WHEN toLower(coalesce(c.predicted_churn, '')) = 'yes' THEN 1 ELSE 0 END) AS predictedChurnCustomers
+    RETURN
+      paymentMethod,
+      totalCustomers,
+      predictedChurnCustomers,
+      CASE WHEN totalCustomers = 0 THEN 0 ELSE round((toFloat(predictedChurnCustomers) / totalCustomers) * 100, 2) END AS predictedChurnRatePct
+    ORDER BY predictedChurnRatePct DESC, totalCustomers DESC
+    LIMIT toInteger($limit)
+    `,
+    { limit: safeLimit }
+  );
+
+  const atRiskCustomers = await queryNeo4j(
+    `
+    MATCH (c:Customer)
+    WHERE toLower(coalesce(c.predicted_churn, '')) = 'yes'
+    OPTIONAL MATCH (c)-[:USES_CONTRACT]->(ct:Contract)
+    OPTIONAL MATCH (c)-[:PAYS_VIA]->(pm:PaymentMethod)
+    RETURN
+      c.customer_id AS customerId,
+      c.tenure AS tenure,
+      c.monthly_charges AS monthlyCharges,
+      coalesce(ct.name, '') AS contract,
+      coalesce(pm.name, '') AS paymentMethod
+    ORDER BY c.monthly_charges DESC, c.tenure ASC
+    LIMIT toInteger($limit)
+    `,
+    { limit: safeLimit }
+  );
+
+  const baseSummary = summaryRows[0] || {};
+  const totalCustomers = Number(baseSummary.totalCustomers || 0);
+  const predictedChurnCustomers = Number(baseSummary.predictedChurnCustomers || 0);
+  const actualChurnCustomers = Number(baseSummary.actualChurnCustomers || 0);
+  const predictedChurnRatePct = totalCustomers ? Number(((predictedChurnCustomers / totalCustomers) * 100).toFixed(2)) : 0;
+  const actualChurnRatePct = totalCustomers ? Number(((actualChurnCustomers / totalCustomers) * 100).toFixed(2)) : 0;
+
+  const payload = {
+    question,
+    summary: {
+      totalCustomers,
+      actualChurnCustomers,
+      predictedChurnCustomers,
+      actualChurnRatePct,
+      predictedChurnRatePct
+    },
+    contractRisk,
+    paymentRisk,
+    atRiskCustomers
+  };
+
+  const prompt = `You are a customer retention strategist. Based on the churn analytics payload below, answer the user's question with specific insights and practical recommendations.
+
+User question: ${question || 'Provide churn insights and recommended actions.'}
+
+Payload:
+${JSON.stringify(payload, null, 2)}
+
+Requirements:
+- Keep response concise and actionable.
+- Mention key risk segments with percentages.
+- Suggest 3-5 targeted interventions.
+- Mention one quick-win and one medium-term strategy.`;
+
+  let message = '';
+  try {
+    const completion = await openai.chat.completions.create({
+      model: 'gpt-4',
+      messages: [
+        { role: 'system', content: 'You are an expert ML and retention analytics assistant.' },
+        { role: 'user', content: prompt }
+      ],
+      temperature: 0.3,
+      max_tokens: 500
+    });
+
+    message = completion.choices?.[0]?.message?.content?.trim() || '';
+  } catch (error) {
+    console.warn('OpenAI ML suggestion synthesis unavailable, using local summary:', error.message);
+    message = buildLocalMlSuggestions(payload, question);
+  }
+
+  return {
+    message,
+    payload
+  };
 }
 
 /**
@@ -1477,6 +1699,23 @@ app.post('/api/chat', async (req, res) => {
       return res.status(400).json({ error: 'Message cannot be empty' });
     }
 
+    if (isMlSuggestionQuestion(message)) {
+      try {
+        const suggestion = await getMlSuggestionPayload(message, 10);
+        return res.json({
+          message: suggestion.message,
+          cypher: 'ML_SUGGESTION_ROUTE',
+          results: suggestion.payload,
+          resultCount: Array.isArray(suggestion.payload?.atRiskCustomers)
+            ? suggestion.payload.atRiskCustomers.length
+            : 0,
+          route: 'ml-suggest'
+        });
+      } catch (mlError) {
+        console.warn('ML route fallback to generic chat:', mlError.message);
+      }
+    }
+
     if (/schema/i.test(message) && latestUploadContext?.schemaOptions?.length) {
       const optionsText = latestUploadContext.schemaOptions
         .map((opt, index) => `${index + 1}. ${opt.title} (${opt.nodeLabel}) - ${opt.description}`)
@@ -1651,6 +1890,131 @@ app.post('/api/upload/ingest', async (req, res) => {
   } catch (error) {
     console.error('Ingest Upload Error:', error);
     res.status(500).json({ error: error.message || 'Failed to upload into Neo4j.' });
+  }
+});
+
+/**
+ * ML suggestion endpoint for customer-centric churn graph.
+ */
+app.post('/api/ml/suggest', async (req, res) => {
+  try {
+    const { question = '', limit = 10 } = req.body || {};
+    const suggestion = await getMlSuggestionPayload(String(question || ''), limit);
+
+    return res.json({
+      message: suggestion.message,
+      insights: suggestion.payload
+    });
+  } catch (error) {
+    console.error('ML Suggest Error:', error);
+    return res.status(500).json({ error: error.message || 'Failed to generate ML suggestions.' });
+  }
+});
+
+/**
+ * Run ML pipeline (clean + train + optional Neo4j upload) from UI file upload.
+ */
+app.post('/api/ml/pipeline/run', upload.single('dataFile'), async (req, res) => {
+  const tempInputPath = null;
+  try {
+    if (!req.file) {
+      return res.status(400).json({ error: 'No file uploaded.' });
+    }
+
+    const ext = path.extname(req.file.originalname || '').toLowerCase();
+    if (!['.csv', '.xlsx', '.xls'].includes(ext)) {
+      return res.status(400).json({ error: 'Unsupported file type. Upload CSV or XLSX/XLS.' });
+    }
+
+    const targetColumn = String(req.body?.targetColumn || 'Churn').trim();
+    const uploadNeo4j = String(req.body?.uploadNeo4j || 'true').toLowerCase() !== 'false';
+    const forceUpload = String(req.body?.forceUpload || 'false').toLowerCase() === 'true';
+
+    const uploadDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ml-pipeline-upload-'));
+    const inputPath = path.join(uploadDir, `input${ext}`);
+    fs.writeFileSync(inputPath, req.file.buffer);
+
+    const runStamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const outputDir = path.join(ML_PIPELINE_DIR, 'ui_runs', runStamp);
+    fs.mkdirSync(outputDir, { recursive: true });
+
+    const pythonBin = resolveExistingPythonBin();
+    const args = [
+      '--train-file', inputPath,
+      '--target-column', targetColumn,
+      '--output-dir', outputDir,
+    ];
+
+    if (uploadNeo4j) args.push('--upload-neo4j');
+    if (forceUpload) args.push('--force-upload');
+
+    const execResult = await runPythonScript(pythonBin, ML_PIPELINE_SCRIPT, args, process.env);
+    const metrics = parseJsonFromStdout(execResult.stdout || '');
+
+    const files = metrics?.files || {};
+    const finalTrainedPath = files.final_trained_data || path.join(outputDir, 'final_trained_data.csv');
+    const cleanedPath = files.cleaned_data || path.join(outputDir, 'cleaned_data.csv');
+    const predictionsPath = files.predictions || path.join(outputDir, 'predictions.csv');
+
+    latestMlRunContext = {
+      outputDir,
+      files: {
+        cleaned_data: cleanedPath,
+        predictions: predictionsPath,
+        final_trained_data: finalTrainedPath,
+        model_metrics: path.join(outputDir, 'model_metrics.json'),
+        feature_graph: files.feature_graph || path.join(outputDir, 'feature_graph.png'),
+      },
+      metrics,
+      createdAt: new Date().toISOString(),
+    };
+
+    return res.json({
+      message: 'ML pipeline completed successfully.',
+      metrics,
+      review: {
+        cleanedPreview: readCsvPreview(cleanedPath, 15),
+        predictionPreview: readCsvPreview(predictionsPath, 15),
+        finalTrainedPreview: readCsvPreview(finalTrainedPath, 15),
+      },
+      artifacts: {
+        cleanedData: '/api/ml/pipeline/artifact/cleaned_data',
+        predictions: '/api/ml/pipeline/artifact/predictions',
+        finalTrainedData: '/api/ml/pipeline/artifact/final_trained_data',
+        modelMetrics: '/api/ml/pipeline/artifact/model_metrics',
+        featureGraph: '/api/ml/pipeline/artifact/feature_graph',
+      }
+    });
+  } catch (error) {
+    console.error('ML Pipeline Run Error:', error);
+    return res.status(500).json({ error: error.message || 'Failed to run ML pipeline.' });
+  }
+});
+
+/**
+ * Download artifacts from latest ML pipeline run.
+ */
+app.get('/api/ml/pipeline/artifact/:artifact', async (req, res) => {
+  try {
+    if (!latestMlRunContext?.files) {
+      return res.status(400).json({ error: 'No ML run context found. Run the ML pipeline first.' });
+    }
+
+    const allowed = new Set(['cleaned_data', 'predictions', 'final_trained_data', 'model_metrics', 'feature_graph']);
+    const key = String(req.params.artifact || '').trim();
+    if (!allowed.has(key)) {
+      return res.status(400).json({ error: 'Invalid artifact requested.' });
+    }
+
+    const filePath = latestMlRunContext.files[key];
+    if (!filePath || !fs.existsSync(filePath)) {
+      return res.status(404).json({ error: 'Artifact not found.' });
+    }
+
+    return res.download(filePath);
+  } catch (error) {
+    console.error('ML Artifact Download Error:', error);
+    return res.status(500).json({ error: error.message || 'Failed to download artifact.' });
   }
 });
 

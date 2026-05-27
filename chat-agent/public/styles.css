@@ -379,6 +379,70 @@ main {
     gap: 0.5rem;
 }
 
+.upload-divider {
+    border: none;
+    border-top: 1px dashed var(--border-color);
+    margin: 0.5rem 0;
+}
+
+.section-subtitle {
+    color: var(--secondary-color);
+    font-size: 0.9rem;
+    margin: 0;
+}
+
+.field-label {
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+}
+
+#mlTargetColumnInput {
+    width: 100%;
+    background-color: var(--dark-bg);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    padding: 0.5rem;
+}
+
+.checkbox-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.45rem;
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+}
+
+.ml-actions {
+    grid-template-columns: 1fr;
+}
+
+.ml-preview {
+    padding: 0.5rem;
+    border-radius: 6px;
+    background: var(--dark-bg);
+    border: 1px solid var(--border-color);
+    max-height: 230px;
+    overflow: auto;
+}
+
+.ml-preview.hidden {
+    display: none;
+}
+
+.ml-preview table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.72rem;
+}
+
+.ml-preview th,
+.ml-preview td {
+    border: 1px solid var(--border-color);
+    padding: 0.22rem 0.35rem;
+    text-align: left;
+}
+
 .upload-actions button {
     border: none;
     border-radius: 6px;

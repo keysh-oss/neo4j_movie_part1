@@ -69,6 +69,29 @@
                         </div>
 
                         <div id="schemaSummary" class="schema-summary muted">No file analyzed yet.</div>
+
+                        <hr class="upload-divider" />
+
+                        <h4 class="section-subtitle">🧠 ML Pipeline (Clean → Train → Upload)</h4>
+                        <p class="muted">Run the ML pipeline on CSV/XLSX, review cleaned/final-trained data, and optionally upload to Neo4j.</p>
+
+                        <label class="field-label" for="mlTargetColumnInput">Target Column</label>
+                        <input type="text" id="mlTargetColumnInput" value="Churn" />
+
+                        <label class="checkbox-row">
+                            <input type="checkbox" id="mlUploadNeo4jCheckbox" checked>
+                            <span>Upload ML graph data to Neo4j (`network`) after training</span>
+                        </label>
+
+                        <div class="upload-actions ml-actions">
+                            <button id="runMlPipelineButton" type="button">Run ML Pipeline</button>
+                            <button id="downloadFinalTrainedButton" type="button" disabled>Download Final Trained CSV</button>
+                            <button id="downloadCleanedMlButton" type="button" disabled>Download Cleaned CSV</button>
+                            <button id="downloadPredictionsMlButton" type="button" disabled>Download Predictions CSV</button>
+                        </div>
+
+                        <div id="mlSummary" class="schema-summary muted">No ML pipeline run yet.</div>
+                        <div id="mlPreview" class="ml-preview hidden"></div>
                     </div>
                 </div>
 
