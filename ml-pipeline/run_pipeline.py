@@ -31,13 +31,21 @@ EXCLUDED_FEATURE_COLUMNS = {
     "streamingmovies",
 }
 
+DEFAULT_TELCO_CSV_PATH = os.path.expanduser("~/Downloads/Telco-Customer-Churn_net.csv")
+
 
 def read_tabular_file(file_path: str) -> pd.DataFrame:
-    ext = os.path.splitext(file_path)[1].lower()
+    input_path = os.path.expanduser(str(file_path).strip())
+
+    if os.path.basename(input_path).lower() == "telco-customer-churn_net.csv" and not os.path.exists(input_path):
+        if os.path.exists(DEFAULT_TELCO_CSV_PATH):
+            input_path = DEFAULT_TELCO_CSV_PATH
+
+    ext = os.path.splitext(input_path)[1].lower()
     if ext == ".csv":
-        return pd.read_csv(file_path)
+        return pd.read_csv(input_path)
     if ext in (".xlsx", ".xls"):
-        return pd.read_excel(file_path)
+        return pd.read_excel(input_path)
     raise ValueError(f"Unsupported file extension: {ext}. Use CSV or XLSX.")
 
 
