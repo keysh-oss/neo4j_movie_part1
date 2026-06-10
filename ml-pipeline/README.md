@@ -123,3 +123,7 @@ How to test this :
   --upload-min-clean-rows 100 \
   --upload-min-clean-ratio 0.80 \
   --upload-min-f1 0.65
+
+  ## restart the server 
+
+  pkill -f "node server.js" || true; nohup npm --prefix /Users/keysh/Downloads/neo4j_movie/neo4j_movie_part1/chat-agent start >/tmp/chatagent_server.log 2>&1
