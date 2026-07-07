@@ -20,6 +20,14 @@ const closeSchemaModalButton = document.getElementById('closeSchemaModalButton')
 const confirmSchemaSelectionButton = document.getElementById('confirmSchemaSelectionButton');
 const toggleUploadPanelButton = document.getElementById('toggleUploadPanelButton');
 const toggleQueryDetailsButton = document.getElementById('toggleQueryDetailsButton');
+const mlTargetColumnInput = document.getElementById('mlTargetColumnInput');
+const mlUploadNeo4jCheckbox = document.getElementById('mlUploadNeo4jCheckbox');
+const runMlPipelineButton = document.getElementById('runMlPipelineButton');
+const downloadFinalTrainedButton = document.getElementById('downloadFinalTrainedButton');
+const downloadCleanedMlButton = document.getElementById('downloadCleanedMlButton');
+const downloadPredictionsMlButton = document.getElementById('downloadPredictionsMlButton');
+const mlSummary = document.getElementById('mlSummary');
+const mlPreview = document.getElementById('mlPreview');
 
 const uploadPanelContainer = dataFileInput?.closest('.panel') || null;
 const queryDetailsContainer = queryDetails?.closest('.panel') || null;
@@ -27,6 +35,7 @@ const queryDetailsContainer = queryDetails?.closest('.panel') || null;
 let analyzedSchemaOptions = [];
 let selectedSchemaId = null;
 let analyzedFileKey = null;
+let latestMlArtifacts = null;
 
 function getCurrentFileKey(file) {
     if (!file) return null;
@@ -38,6 +47,103 @@ function getCurrentFileKey(file) {
  */
 function formatJSON(data) {
     return JSON.stringify(data, null, 2);
+}
+
+function renderTinyTable(rows = [], maxRows = 10) {
+    const safeRows = Array.isArray(rows) ? rows.slice(0, maxRows) : [];
+    if (!safeRows.length) return '<p class="muted">No rows available for preview.</p>';
+
+    const columns = Array.from(new Set(safeRows.flatMap(row => Object.keys(row || {})))).slice(0, 10);
+    const head = `<tr>${columns.map(col => `<th>${escapeHtml(col)}</th>`).join('')}</tr>`;
+    const body = safeRows.map(row => `<tr>${columns.map(col => `<td>${escapeHtml(String(row[col] ?? ''))}</td>`).join('')}</tr>`).join('');
+    return `<table><thead>${head}</thead><tbody>${body}</tbody></table>`;
+}
+
+function setMlDownloadsEnabled(enabled) {
+    downloadFinalTrainedButton.disabled = !enabled;
+    downloadCleanedMlButton.disabled = !enabled;
+    downloadPredictionsMlButton.disabled = !enabled;
+}
+
+function resetMlUi() {
+    latestMlArtifacts = null;
+    setMlDownloadsEnabled(false);
+    mlSummary.textContent = 'No ML pipeline run yet.';
+    mlPreview.classList.add('hidden');
+    mlPreview.innerHTML = '';
+}
+
+async function runMlPipelineFromUi() {
+    const file = dataFileInput.files?.[0];
+    if (!file) {
+        addMessageToChat('⚠️ Please select a CSV/XLSX file first for ML pipeline run.', 'bot');
+        return;
+    }
+
+    const targetColumn = (mlTargetColumnInput?.value || 'Churn').trim() || 'Churn';
+    const uploadNeo4j = !!mlUploadNeo4jCheckbox?.checked;
+
+    showLoading(true);
+    try {
+        const formData = new FormData();
+        formData.append('dataFile', file);
+        formData.append('targetColumn', targetColumn);
+        formData.append('uploadNeo4j', uploadNeo4j ? 'true' : 'false');
+
+        const response = await fetch(`${API_BASE_URL}/api/ml/pipeline/run`, {
+            method: 'POST',
+            body: formData
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || 'ML pipeline failed');
+
+        latestMlArtifacts = data.artifacts || null;
+        setMlDownloadsEnabled(!!latestMlArtifacts);
+
+        const metrics = data.metrics || {};
+        const bestModel = metrics.best_model || {};
+        const uploadInfo = metrics.neo4j_upload || {};
+
+        mlSummary.textContent = `ML run complete. Best model: ${bestModel.name || 'N/A'} (F1: ${Number(bestModel.f1 || 0).toFixed(4)}). Neo4j upload: ${uploadInfo.uploaded ? 'Done' : (uploadInfo.attempted ? 'Blocked/Failed' : 'Skipped')}.`;
+
+        mlPreview.classList.remove('hidden');
+        mlPreview.innerHTML = `
+            <p><strong>Final Trained Data (sample)</strong></p>
+            ${renderTinyTable(data.review?.finalTrainedPreview || [], 8)}
+        `;
+
+        queryDetails.innerHTML = `
+            <p><strong>ML Pipeline Summary</strong></p>
+            <code>${escapeHtml(formatJSON({
+                bestModel: metrics.best_model,
+                algorithmsUsed: metrics.algorithms_used_count,
+                uploadGate: metrics.upload_gate,
+                neo4jUpload: metrics.neo4j_upload
+            }))}</code>
+        `;
+        setPanelCollapsed(queryDetailsContainer, toggleQueryDetailsButton, false);
+
+        addMessageToChat(`✅ ML pipeline completed for ${file.name}. Review final trained data preview and download artifacts if needed.`, 'bot');
+    } catch (error) {
+        console.error(error);
+        addMessageToChat(`⚠️ ${error.message}`, 'bot');
+    } finally {
+        showLoading(false);
+    }
+}
+
+function downloadMlArtifact(key) {
+    if (!latestMlArtifacts?.[key]) {
+        addMessageToChat('⚠️ No ML artifact available yet. Run ML pipeline first.', 'bot');
+        return;
+    }
+    const link = document.createElement('a');
+    link.href = latestMlArtifacts[key];
+    link.target = '_blank';
+    link.rel = 'noopener';
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
 }
 
 /**
@@ -382,6 +488,10 @@ async function uploadSelectedSchemaToNeo4j() {
 chatForm.addEventListener('submit', sendMessage);
 analyzeFileButton?.addEventListener('click', analyzeUploadedFile);
 uploadFileButton?.addEventListener('click', uploadSelectedSchemaToNeo4j);
+runMlPipelineButton?.addEventListener('click', runMlPipelineFromUi);
+downloadFinalTrainedButton?.addEventListener('click', () => downloadMlArtifact('finalTrainedData'));
+downloadCleanedMlButton?.addEventListener('click', () => downloadMlArtifact('cleanedData'));
+downloadPredictionsMlButton?.addEventListener('click', () => downloadMlArtifact('predictions'));
 dataFileInput?.addEventListener('change', () => {
     const file = dataFileInput.files?.[0];
     selectedSchemaId = null;
@@ -392,9 +502,12 @@ dataFileInput?.addEventListener('change', () => {
     if (file) {
         schemaSummary.textContent = `${file.name} selected. Click "Upload to Neo4j" for auto-best schema, or click "Analyze Schema" to choose from 3 options.`;
         uploadFileButton.disabled = false;
+        resetMlUi();
+        mlSummary.textContent = `${file.name} selected. Run ML pipeline to clean/train/review and optionally upload to Neo4j.`;
     } else {
         schemaSummary.textContent = 'No file analyzed yet.';
         uploadFileButton.disabled = true;
+        resetMlUi();
     }
 });
 toggleUploadPanelButton?.addEventListener('click', () => togglePanel(uploadPanelContainer, toggleUploadPanelButton));
@@ -419,6 +532,7 @@ messageInput.addEventListener('keydown', (e) => {
 document.addEventListener('DOMContentLoaded', () => {
     setPanelCollapsed(uploadPanelContainer, toggleUploadPanelButton, false);
     setPanelCollapsed(queryDetailsContainer, toggleQueryDetailsButton, false);
+    resetMlUi();
     checkConnection();
     // Re-check connection every 30 seconds
     setInterval(checkConnection, 30000);
